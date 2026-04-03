@@ -3,28 +3,22 @@
 # File: train_transformer.py
 #
 # Purpose:
-# Task 4: Re-implement the MNIST recognition network using transformer layers
-# instead of convolutional layers. Divides the 28x28 image into patches,
-# embeds them as tokens, passes through a transformer encoder, and classifies.
+# Task 4: Re-implement the MNIST recognition network using transformer layers.
+# Uses the provided NetTransformer template from Professor Maxwell and Andy Zhao.
+# The forward method has been completed as required by the assignment.
 #
 # Usage:
 #   python src/train_transformer.py
 #
 # What it does:
-#   1. Divides 28x28 image into patches (7x7 patches = 16 tokens)
-#   2. Projects each patch through a linear layer to create token embeddings
-#   3. Adds a CLS token and positional encodings
-#   4. Passes tokens through a transformer encoder
-#   5. Uses CLS token output for classification through FC layers
+#   1. Splits 28x28 image into overlapping patches using nn.Unfold
+#   2. Projects patches into token embeddings via linear layer
+#   3. Adds learnable positional encodings
+#   4. Passes tokens through a stack of transformer encoder layers
+#   5. Pools tokens (mean or CLS) and classifies through MLP head
 #   6. Trains on MNIST and plots training/testing curves
 #
-# Transformer Architecture:
-#   patch_embed:  patch_size*patch_size -> embed_dim (linear projection)
-#   cls_token:    learnable classification token
-#   pos_embed:    learnable positional encoding
-#   encoder:      num_layers transformer encoder layers with num_heads attention
-#   fc1:          embed_dim -> 50 + ReLU + Dropout
-#   fc2:          50 -> 10 + log_softmax
+# Template credit: Bruce A. Maxwell and Andy Zhao, Spring 2026
 
 # import statements
 import sys
@@ -44,90 +38,228 @@ MODELS_DIR  = os.path.join(PROJECT_ROOT, 'models')
 RESULTS_DIR = os.path.join(PROJECT_ROOT, 'results')
 
 
-# Transformer-based network for MNIST digit recognition
+# Configuration class for the transformer network
+class NetConfig:
+
+    def __init__(self,
+                 name='vit_base',
+                 dataset='mnist',
+                 patch_size=4,
+                 stride=2,
+                 embed_dim=48,
+                 depth=4,
+                 num_heads=8,
+                 mlp_dim=128,
+                 dropout=0.1,
+                 use_cls_token=False,
+                 epochs=15,
+                 batch_size=64,
+                 lr=1e-3,
+                 weight_decay=1e-4,
+                 seed=0,
+                 optimizer='adamw',
+                 device='mps',
+                 ):
+
+        # Dataset fixed attributes
+        self.image_size = 28
+        self.in_channels = 1
+        self.num_classes = 10
+
+        # Variable things
+        self.name = name
+        self.dataset = dataset
+        self.patch_size = patch_size
+        self.stride = stride
+        self.embed_dim = embed_dim
+        self.depth = depth
+        self.num_heads = num_heads
+        self.mlp_dim = mlp_dim
+        self.dropout = dropout
+        self.use_cls_token = use_cls_token
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.seed = seed
+        self.optimizer = optimizer
+        self.device = device
+
+        # Config string for logging
+        s = "Name,Dataset,PatchSize,Stride,Dim,Depth,Heads,MLPDim,Dropout,CLS,Epochs,Batch,LR,Decay,Seed,Optimizer,TestAcc,BestEpoch\n"
+        s += "%s,%s,%d,%d,%d,%d,%d,%d,%0.2f,%s,%d,%d,%f,%f,%d,%s," % (
+            self.name, self.dataset, self.patch_size, self.stride,
+            self.embed_dim, self.depth, self.num_heads, self.mlp_dim,
+            self.dropout, self.use_cls_token, self.epochs, self.batch_size,
+            self.lr, self.weight_decay, self.seed, self.optimizer
+        )
+        self.config_string = s
+
+        return
+
+
+# Patch Embedding class: converts an image into a sequence of patch embeddings
+class PatchEmbedding(nn.Module):
+    """
+    Converts an image into a sequence of patch embeddings.
+    Input:  x of shape (B, C, H, W)
+    Output: tokens of shape (B, N, D)
+    where B = batch size, N = number of patches, D = embedding dimension
+    """
+
+    def __init__(self, image_size, patch_size, stride, in_channels, embed_dim):
+        super().__init__()
+
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.stride = stride
+        self.in_channels = in_channels
+        self.embed_dim = embed_dim
+
+        # Unfold extracts patches: supports overlapping (stride < patch_size)
+        self.unfold = nn.Unfold(kernel_size=patch_size, stride=stride)
+
+        # Each patch is flattened into one vector
+        self.patch_dim = in_channels * patch_size * patch_size
+
+        # Project flattened patch into embedding space
+        self.proj = nn.Linear(self.patch_dim, self.embed_dim)
+
+        # Precompute number of patches
+        self.num_patches = self._compute_num_patches()
+
+    # Computes how many patches are extracted from the image
+    def _compute_num_patches(self):
+        positions_per_dim = ((self.image_size - self.patch_size) // self.stride) + 1
+        return positions_per_dim * positions_per_dim
+
+    # Extract patches and convert them to embeddings
+    def forward(self, x):
+        # Step 1: extract patches -> (B, patch_dim, N)
+        x = self.unfold(x)
+        # Step 2: transpose -> (B, N, patch_dim)
+        x = x.transpose(1, 2)
+        # Step 3: project into embedding space -> (B, N, embed_dim)
+        x = self.proj(x)
+        return x
+
+
+# The Transformer Network class (template from Professor Maxwell and Andy Zhao)
 class NetTransformer(nn.Module):
     """
     Vision Transformer for MNIST classification.
-    Divides 28x28 image into patches, embeds them as tokens,
-    passes through transformer encoder, and classifies using CLS token.
+    Network structure:
+        Patch embedding layer -> dropout ->
+        Transformer encoder (depth layers with dropout) ->
+        Token averaging or CLS token ->
+        LayerNorm -> Linear + GELU + Linear -> log_softmax
     """
 
-    def __init__(self, patch_size=7, embed_dim=64, num_heads=4,
-                 num_layers=2, num_classes=10, dropout=0.1):
+    # Defines the layers of the network
+    def __init__(self, config):
         super(NetTransformer, self).__init__()
 
-        self.patch_size = patch_size
-        self.embed_dim = embed_dim
-        # Number of patches: (28 / 7)^2 = 16 for patch_size=7
-        self.num_patches = (28 // patch_size) ** 2
+        # Make the patch embedding layer
+        self.patch_embed = PatchEmbedding(
+            image_size=config.image_size,
+            patch_size=config.patch_size,
+            stride=config.stride,
+            in_channels=config.in_channels,
+            embed_dim=config.embed_dim,
+        )
 
-        # Step 1: Patch embedding - linear projection of flattened patches
-        # Each patch is patch_size * patch_size pixels -> embed_dim dimensions
-        self.patch_embed = nn.Linear(patch_size * patch_size, embed_dim)
+        # How many tokens are there?
+        num_tokens = self.patch_embed.num_patches
+        print("Number of tokens: %d" % (num_tokens))
 
-        # CLS token: a learnable token prepended to the sequence for classification
-        self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim))
+        # Does it use a classifier token or a global average token?
+        self.use_cls_token = config.use_cls_token
 
-        # Positional encoding: learnable position embeddings for each token + CLS
-        self.pos_embed = nn.Parameter(torch.randn(1, self.num_patches + 1, embed_dim))
+        # If using CLS token, create a learnable token parameter
+        if self.use_cls_token:
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, config.embed_dim))
+            total_tokens = num_tokens + 1
+        else:
+            self.cls_token = None
+            total_tokens = num_tokens
 
-        # Dropout after embedding
-        self.embed_dropout = nn.Dropout(dropout)
+        # Learnable positional embedding, one for each token
+        self.pos_embed = nn.Parameter(
+            torch.zeros(1, total_tokens, config.embed_dim))
+        self.pos_dropout = nn.Dropout(config.dropout)
 
-        # Step 2: Transformer encoder
+        # Transformer encoder layer with multi-head attention, FFN, norm, residual
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim,
-            nhead=num_heads,
-            dim_feedforward=embed_dim * 4,
-            dropout=dropout,
-            batch_first=True
-        )
-        self.transformer_encoder = nn.TransformerEncoder(
-            encoder_layer, num_layers=num_layers
+            d_model=config.embed_dim,
+            nhead=config.num_heads,
+            dim_feedforward=config.mlp_dim,
+            dropout=config.dropout,
+            activation='gelu',
+            batch_first=True,
+            norm_first=True,
         )
 
-        # Step 3 & 4: Classification head
-        # Linear layer + ReLU + Dropout -> final output layer
-        self.fc1 = nn.Linear(embed_dim, 50)
-        self.fc_dropout = nn.Dropout(dropout)
-        self.fc2 = nn.Linear(50, num_classes)
+        # Stack of transformer layers
+        self.encoder = nn.TransformerEncoder(
+            encoder_layer=encoder_layer,
+            num_layers=config.depth,
+        )
 
-    # Computes a forward pass: image -> patches -> embed -> transformer -> classify
+        # Final normalization layer prior to classification
+        self.norm = nn.LayerNorm(config.embed_dim)
+
+        # Classification MLP head
+        self.classifier = nn.Sequential(
+            nn.Linear(config.embed_dim, config.mlp_dim),
+            nn.GELU(),
+            nn.Linear(config.mlp_dim, config.num_classes)
+        )
+
+        return
+
+    # Initialize special parameters (positional embedding, CLS token)
+    def _init_parameters(self):
+        nn.init.trunc_normal_(self.pos_embed, std=.02)
+        if self.cls_token is not None:
+            nn.init.trunc_normal_(self.cls_token, std=0.02)
+
+    # Computes a forward pass through the transformer
+    # Input x: (B, 1, 28, 28) -> Output: logits (B, num_classes)
     def forward(self, x):
-        batch_size = x.shape[0]
+        # Execute the patch embedding layer
+        x = self.patch_embed(x)
 
-        # === Step 1: Create patches from the image ===
-        # Input: [B, 1, 28, 28] -> unfold into patches -> [B, num_patches, patch_size^2]
-        patches = x.unfold(2, self.patch_size, self.patch_size) \
-                   .unfold(3, self.patch_size, self.patch_size)
-        patches = patches.contiguous().view(batch_size, -1,
-                                            self.patch_size * self.patch_size)
+        # Get the batch size (0 dimension of x)
+        batch_size = x.size(0)
 
-        # === Step 2: Embed patches through linear layer ===
-        # [B, num_patches, patch_size^2] -> [B, num_patches, embed_dim]
-        tokens = self.patch_embed(patches)
+        # Add the optional CLS token to the set
+        if self.use_cls_token:
+            cls_token = self.cls_token.expand(batch_size, -1, -1)
+            x = torch.cat([cls_token, x], dim=1)
 
-        # === Step 3: Prepend CLS token ===
-        # [B, 1, embed_dim] -> cat -> [B, num_patches+1, embed_dim]
-        cls_tokens = self.cls_token.expand(batch_size, -1, -1)
-        tokens = torch.cat([cls_tokens, tokens], dim=1)
+        # Add the learnable positional embedding to each token
+        x = x + self.pos_embed
 
-        # === Step 4: Add positional encoding and apply dropout ===
-        tokens = tokens + self.pos_embed
-        tokens = self.embed_dropout(tokens)
+        # Run the dropout layer right after the patch embedding
+        x = self.pos_dropout(x)
 
-        # === Step 5: Pass through transformer encoder ===
-        tokens = self.transformer_encoder(tokens)
+        # Run the transformer encoder
+        x = self.encoder(x)
 
-        # === Step 6: Use CLS token output for classification ===
-        cls_output = tokens[:, 0]  # First token is the CLS token
+        # Either pool the tokens or use the CLS token (first token)
+        if self.use_cls_token:
+            x = x[:, 0]  # Classify based on the CLS token
+        else:
+            x = x.mean(dim=1)  # Classify using the mean token vector
 
-        # === Step 7: Classification head ===
-        x = F.relu(self.fc1(cls_output))
-        x = self.fc_dropout(x)
-        x = F.log_softmax(self.fc2(x), dim=1)
+        # Final normalization of the token to classify
+        x = self.norm(x)
 
-        return x
+        # Call the classification MLP
+        x = self.classifier(x)
+
+        # Return the softmax of the output layer
+        return F.log_softmax(x, dim=1)
 
 
 # Trains the transformer network for one epoch, returns average loss and accuracy
@@ -217,20 +349,33 @@ def plot_training_curves(train_losses, test_losses, train_accs, test_accs, save_
 # Main function: builds, trains, and evaluates the transformer model on MNIST
 def main(argv):
 
-    # === Step 1: Set hyperparameters ===
+    # === Step 1: Setup configuration with default settings ===
 
-    n_epochs = 10
-    batch_size_train = 64
-    batch_size_test = 1000
-    learning_rate = 0.001
-    random_seed = 42
+    config = NetConfig(
+        patch_size=4,
+        stride=2,
+        embed_dim=48,
+        depth=4,
+        num_heads=8,
+        mlp_dim=128,
+        dropout=0.1,
+        use_cls_token=False,
+        epochs=15,
+        batch_size=64,
+        lr=1e-3,
+        weight_decay=1e-4,
+        seed=0,
+        optimizer='adamw',
+        device='cpu',
+    )
 
-    torch.manual_seed(random_seed)
+    torch.manual_seed(config.seed)
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Using device: {device}')
 
-    # Create output directories if they don't exist
+    # Create output directories
+    os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(MODELS_DIR, exist_ok=True)
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
@@ -244,7 +389,7 @@ def main(argv):
                                        torchvision.transforms.ToTensor(),
                                        torchvision.transforms.Normalize((0.1307,), (0.3081,))
                                    ])),
-        batch_size=batch_size_train, shuffle=True)
+        batch_size=config.batch_size, shuffle=True)
 
     test_loader = torch.utils.data.DataLoader(
         torchvision.datasets.MNIST(DATA_DIR, train=False, download=True,
@@ -252,21 +397,14 @@ def main(argv):
                                        torchvision.transforms.ToTensor(),
                                        torchvision.transforms.Normalize((0.1307,), (0.3081,))
                                    ])),
-        batch_size=batch_size_test, shuffle=False)
+        batch_size=1000, shuffle=False)
 
     print(f'Training set: {len(train_loader.dataset)} examples')
     print(f'Test set:     {len(test_loader.dataset)} examples')
 
     # === Step 3: Initialize transformer model ===
 
-    model = NetTransformer(
-        patch_size=7,       # 7x7 patches -> 16 patches from 28x28 image
-        embed_dim=64,       # Token embedding dimension
-        num_heads=4,        # Number of attention heads
-        num_layers=2,       # Number of transformer encoder layers
-        num_classes=10,     # 10 digit classes
-        dropout=0.1         # Dropout rate
-    ).to(device)
+    model = NetTransformer(config).to(device)
 
     print(f'\nTransformer Network Architecture:')
     print(model)
@@ -276,16 +414,22 @@ def main(argv):
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f'Total parameters: {total_params:,}')
-    print(f'Trainable parameters: {trainable_params:,}\n')
+    print(f'Trainable parameters: {trainable_params:,}')
 
-    # Use Adam optimizer (works better with transformers than SGD)
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+    # Print config string
+    print(f'\nConfig: {config.config_string}\n')
+
+    # Use AdamW optimizer (as specified in config)
+    optimizer = optim.AdamW(model.parameters(), lr=config.lr,
+                            weight_decay=config.weight_decay)
 
     # === Step 4: Train the model epoch by epoch ===
 
     print('========================================')
-    print(f'Training for {n_epochs} epochs')
-    print(f'Batch size: {batch_size_train}, LR: {learning_rate}, Optimizer: Adam')
+    print(f'Training for {config.epochs} epochs')
+    print(f'Batch size: {config.batch_size}, LR: {config.lr}, Optimizer: AdamW')
+    print(f'Patch size: {config.patch_size}, Stride: {config.stride}')
+    print(f'Embed dim: {config.embed_dim}, Depth: {config.depth}, Heads: {config.num_heads}')
     print('========================================\n')
 
     train_losses = []
@@ -293,8 +437,8 @@ def main(argv):
     train_accs = []
     test_accs = []
 
-    for epoch in range(1, n_epochs + 1):
-        print(f'--- Epoch {epoch}/{n_epochs} ---')
+    for epoch in range(1, config.epochs + 1):
+        print(f'--- Epoch {epoch}/{config.epochs} ---')
         train_loss, train_acc = train_network(model, device, train_loader, optimizer, epoch)
         test_loss, test_acc = test_network(model, device, test_loader)
 
@@ -318,6 +462,7 @@ def main(argv):
     print(f'Transformer training complete!')
     print(f'Final training accuracy: {train_accs[-1]:.2f}%')
     print(f'Final test accuracy:     {test_accs[-1]:.2f}%')
+    print(f'Best test accuracy:      {max(test_accs):.2f}% (epoch {test_accs.index(max(test_accs)) + 1})')
     print(f'Model saved to: {model_path}')
     print(f'========================================')
 
